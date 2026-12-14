@@ -11,7 +11,7 @@ scripts and notebooks rather than a command-line application.
 | Module | Summary | Documentation |
 | --- | --- | --- |
 | `biotools.structure` | Structure I/O, chain manipulation, alignment, geometric contacts, distance and interaction matrices, DSSP, FreeSASA, and visualization | [Structure guide](doc/structure/README.md) |
-| `biotools.sequence` | Protein-sequence alignment, FASTA utilities, and local BLAST searches | [Sequence guide](doc/sequence/README.md) |
+| `biotools.sequence` | Protein-sequence alignment, FASTA utilities, local BLAST searches, and MMseqs2 similarity searches | [Sequence guide](doc/sequence/README.md) |
 | `biotools.mdtools` | OpenMM-based preparation, minimization, equilibration, fixed-length production trajectories, restart support, and diagnostic plots | [Molecular-dynamics guide](doc/md/README.md) |
 
 The implementation is organized into focused submodules. The original
@@ -27,6 +27,7 @@ and py3Dmol.
 Some workflows use separately installed command-line tools:
 
 - local sequence searches require NCBI BLAST+ (`makeblastdb` and `blastp`);
+- FASTA-versus-FASTA similarity searches require MMseqs2 (`mmseqs`);
 - secondary-structure assignment requires DSSP (`dssp` or `mkdssp`); and
 - solvent-accessibility analysis requires FreeSASA (`freesasa`);
 - triangulated molecular surfaces require MSMS (`msms`); and

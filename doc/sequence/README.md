@@ -13,10 +13,12 @@
   - [Write FASTA](#write-fasta)
   - [Read FASTA](#read-fasta)
 - [Local BLAST searches](#local-blast-searches)
+- [MMseqs2 similarity searches](#mmseqs2-similarity-searches)
 - [Compatibility imports](#compatibility-imports)
 
 `biotools.sequence` provides small helpers for protein-sequence alignment,
-simple FASTA files, and local protein BLAST databases.
+simple FASTA files, local protein BLAST databases, and MMseqs2 similarity
+searches.
 
 ## Installation and external tools
 
@@ -27,7 +29,9 @@ python -m pip install -e .
 ```
 
 Local BLAST workflows additionally require the NCBI BLAST+ executables
-`makeblastdb` and `blastp` on `PATH`.
+`makeblastdb` and `blastp` on `PATH`. MMseqs2 similarity searches require the
+`mmseqs` executable on `PATH`, for example via
+`conda install -c bioconda mmseqs2`.
 
 ## Global protein alignment
 
@@ -144,6 +148,73 @@ print(hits)
 as `90`. Results are returned as a pandas `DataFrame`; the current parser is
 intended for database identifiers in the PDB-style format expected by the
 project and retains hits above 50% sequence identity.
+
+## MMseqs2 similarity searches
+
+`mmseqs_search()` searches two FASTA files against each other with
+[MMseqs2](https://github.com/soedinglab/mmseqs2) and returns the reported
+alignments as a pandas `DataFrame`:
+
+```python
+from biotools.sequence import mmseqs_search
+
+hits = mmseqs_search(
+    "query.fasta",
+    "target.fasta",
+    evalue=1e-5,
+    min_identity=0.5,
+)
+print(hits)
+```
+
+Each row is one alignment with the columns `query`, `target`, `identity`
+(percentage), `e-value`, `bitscore`, `alignment-length`, `query-start`,
+`query-end`, `target-start`, and `target-end`. The function runs
+`mmseqs easy-search`, removes its temporary working directory afterwards, and
+raises `FileNotFoundError` when `mmseqs` is not installed.
+
+Optional arguments control the search: `min_alignment_length` filters short
+alignments, `sensitivity` maps to the MMseqs2 `-s` value, `threads` limits the
+CPU cores, and `tmp_dir` keeps the MMseqs2 working files in a persistent
+directory instead of a temporary one. Pass `verbose=False` to suppress
+progress logging.
+
+## Typed MMseqs2 API
+
+For workflows that reuse databases, cluster sequences, or need typed hit
+objects instead of a `DataFrame`, `biotools.sequence` also exposes a typed
+MMseqs2 layer: `createdb()`, `search()`, `cluster()`, `best_per_group()`, a
+`convertalis()` escape hatch, and the `Database`, `Hit`, `SearchResults`, and
+`ClusterResult` types. All names in results are full FASTA headers, never
+MMseqs2-internal numeric IDs.
+
+```python
+from biotools.sequence import createdb, search, cluster
+
+query = createdb("query.fasta")          # path or iterable of (header, seq)
+target = createdb("target.fasta")
+
+results = search(query, target, evalue=1e-5, min_seq_id=0.5)
+for hit in results:                      # lazy, streaming Hit objects
+    print(hit.target, hit.fident, hit.evalue)
+
+frame = results.to_dataframe()           # or results.to_tsv("hits.tsv")
+```
+
+`createdb()` accepts a FASTA path or an iterable of `(header, sequence)`
+pairs. Without an explicit `path` it stores the database in a managed cache
+keyed by file path/size/mtime or by content, so repeated calls reuse the same
+database. `Database` exposes `len()`, `headers`, `ids`, `lookup`, `header()`,
+`contains()`, `sequence()`, and `subset()` (which preserves source order and
+accepts headers or IDs).
+
+`search()` returns a lazy `SearchResults`; iterate it for `Hit` objects, call
+`to_dataframe()`/`to_tsv()` to serialize, or pass `unique_targets=True` to get
+only the best hit per target. `best_per_group(hits, key=..., by=...,
+tie_break=...)` reduces any hit list to one entry per group. `cluster()`
+returns a `ClusterResult` with `.members`, `.representatives`, `to_fasta()`,
+and `to_tsv()`. `convertalis(result_db, format, query_db=..., target_db=...)`
+is an expert escape hatch that returns raw `convertalis` TSV text.
 
 ## Compatibility imports
 

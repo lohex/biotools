@@ -6,6 +6,24 @@ dated version section and leave `Unreleased` ready for new work.
 
 ## Unreleased
 
+### Added
+
+- Added `mmseqs_search()` to `biotools.sequence` for FASTA-versus-FASTA
+  similarity searches with MMseqs2, returning alignments as a pandas
+  DataFrame with identity, E-value, bitscore, alignment length, and start/end
+  positions.
+- Added the planning document `TODOS/mmseqs_python_api.md`, defining the
+  target MMseqs2 Python API (`Database`, `Hit`, `SearchResults`,
+  `ClusterResult`, `createdb`, `cluster`, `search`, `subset`,
+  `best_per_group`) as an evolution of `mmseqs_search()`.
+- Added the typed MMseqs2 API to `biotools.sequence`: `createdb()`,
+  `search()`, `cluster()`, `best_per_group()`, and a `convertalis()` escape
+  hatch, plus the `Database`, `Hit`, `SearchResults`, and `ClusterResult`
+  types. Search results are lazy, iterable `Hit` objects carrying full FASTA
+  headers (never MMseqs2-internal IDs), with `to_dataframe()`/`to_tsv()`
+  export; `createdb()` accepts FASTA paths or iterables of sequence pairs and
+  caches managed databases by content.
+
 ### Changed
 
 - Organized the changelog into dated package-version sections and clarified
