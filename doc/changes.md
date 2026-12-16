@@ -6,8 +6,13 @@ dated version section and leave `Unreleased` ready for new work.
 
 ## Unreleased
 
+## 0.10.1 - 2026-12-16
+
 ### Added
 
+- Added `TODOS/mmseqs_python_api_review_consolidated.md`, consolidating
+  MMseqs2 API review findings, reproduced correctness failures, remaining
+  risks, and regression-test acceptance criteria.
 - Added `mmseqs_search()` to `biotools.sequence` for FASTA-versus-FASTA
   similarity searches with MMseqs2, returning alignments as a pandas
   DataFrame with identity, E-value, bitscore, alignment length, and start/end
@@ -28,6 +33,41 @@ dated version section and leave `Unreleased` ready for new work.
 
 - Organized the changelog into dated package-version sections and clarified
   the versioning instructions for future updates.
+
+### Fixed
+
+- MMseqs2 follow-up fixes: managed cache rebuilds publish complete generations
+  through an atomic pointer switch and keep existing handles on their original
+  generation, preventing mixed data/index files after interrupted publication.
+  Older flat cache entries are regenerated in the new layout on first use.
+- Restored MMseqs2 accession lookup, including UniProt accessions in nested
+  subsets, by filtering inherited lookup entries against actual database keys.
+- Direct `SearchResults` instances use independent TSV caches and can retry
+  failed conversions; searches and clustering create missing `tmp` parents.
+- Explicit database destinations now reject existing database artifacts with
+  `FileExistsError`, including with `rebuild=True`, instead of overwriting them.
+- Added regression coverage for publication interruptions before and after the
+  cache pointer switch, retained database handles, accession ambiguity, shared
+  result directories, conversion retry, and explicit destination protection.
+- MMseqs2 API review fixes: `Database.subset()` results keep the internal
+  keys of their source sequences, integer access uses those keys, unknown
+  identifiers raise `KeyError`, and parsed names shared by several sequences
+  are rejected as ambiguous instead of silently resolving to one record.
+- `search()` now keeps the MMseqs2 alignment backtrace, so `Hit.mismatch`
+  and `Hit.gapopen` report exact counters instead of length-derived
+  estimates.
+- `cluster()` resolves memberships from full FASTA headers
+  (`createtsv --full-header`) and validates them against the clustered
+  database, so sequences whose parsed names collide stay distinct.
+- `mmseqs_search()` requests `qheader`/`theader` columns and passes reported
+  names through unchanged instead of resolving them against FASTA headers.
+- Repeated `search()` calls may share one `tmp` directory: each search runs
+  in a private working subdirectory, so result databases and TSV files no
+  longer collide.
+- The managed database cache is hardened: builds are serialized per cache
+  key, staged, and published only when complete; incomplete cache entries
+  are rebuilt on reuse. `createdb()` gained a `rebuild=True` option to force
+  a rebuild of a managed cache entry.
 
 ## 0.9.1 - 2026-09-29
 

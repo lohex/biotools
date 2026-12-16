@@ -169,9 +169,10 @@ print(hits)
 
 Each row is one alignment with the columns `query`, `target`, `identity`
 (percentage), `e-value`, `bitscore`, `alignment-length`, `query-start`,
-`query-end`, `target-start`, and `target-end`. The function runs
-`mmseqs easy-search`, removes its temporary working directory afterwards, and
-raises `FileNotFoundError` when `mmseqs` is not installed.
+`query-end`, `target-start`, and `target-end`. The `query` and `target`
+columns carry the full FASTA headers exactly as reported by MMseqs2. The
+function runs `mmseqs easy-search`, removes its temporary working directory
+afterwards, and raises `FileNotFoundError` when `mmseqs` is not installed.
 
 Optional arguments control the search: `min_alignment_length` filters short
 alignments, `sensitivity` maps to the MMseqs2 `-s` value, `threads` limits the
@@ -204,16 +205,36 @@ frame = results.to_dataframe()           # or results.to_tsv("hits.tsv")
 `createdb()` accepts a FASTA path or an iterable of `(header, sequence)`
 pairs. Without an explicit `path` it stores the database in a managed cache
 keyed by file path/size/mtime or by content, so repeated calls reuse the same
-database. `Database` exposes `len()`, `headers`, `ids`, `lookup`, `header()`,
-`contains()`, `sequence()`, and `subset()` (which preserves source order and
-accepts headers or IDs).
+database; pass `rebuild=True` to rebuild a managed cache entry from the
+current input. Cache entries are built as complete generations and selected
+by an atomic pointer switch. Existing handles retain their original generation
+across rebuilds; `Database.path` identifies that generation. Previous
+generations are retained while they may still be in use; automatic cache
+cleanup is not provided. The generation layout uses filesystem symlinks.
+Older flat cache entries are left in place and regenerated in the new layout
+on first use. Explicit destination paths reject existing database artifacts
+with `FileExistsError`, including when `rebuild=True` is passed.
+`Database` exposes `len()`, `headers`, `ids`, `lookup`,
+`header()`, `contains()`, `sequence()`, and `subset()`. Subset databases keep
+the internal keys of their source sequences; integer access therefore uses
+database keys (see `ids`), and names shared by several sequences are rejected
+as ambiguous instead of silently resolving to one record. MMseqs2 accessions
+from `.lookup` (for example `P12345` for a UniProt header) are accepted when
+unambiguous; inherited lookup entries for keys outside a subset are ignored.
 
 `search()` returns a lazy `SearchResults`; iterate it for `Hit` objects, call
 `to_dataframe()`/`to_tsv()` to serialize, or pass `unique_targets=True` to get
-only the best hit per target. `best_per_group(hits, key=..., by=...,
-tie_break=...)` reduces any hit list to one entry per group. `cluster()`
-returns a `ClusterResult` with `.members`, `.representatives`, `to_fasta()`,
-and `to_tsv()`. `convertalis(result_db, format, query_db=..., target_db=...)`
+only the best hit per target. Searches keep the alignment backtrace, so
+`Hit.mismatch` and `Hit.gapopen` are exact counters. Each search runs in a
+private working subdirectory, so repeated searches may share one `tmp`
+directory. Missing `tmp` parents are created for searches and clustering.
+Directly constructed `SearchResults` also use separate TSV caches when their
+result databases share a directory.
+`best_per_group(hits, key=..., by=..., tie_break=...)` reduces any hit list
+to one entry per group. `cluster()` returns a `ClusterResult` with
+`.members`, `.representatives`, `to_fasta()`, and `to_tsv()`; memberships are
+keyed by full FASTA headers, so sequences with colliding parsed names stay
+distinct. `convertalis(result_db, format, query_db=..., target_db=...)`
 is an expert escape hatch that returns raw `convertalis` TSV text.
 
 ## Compatibility imports

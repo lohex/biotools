@@ -12,26 +12,35 @@ This module provides two layers:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import os
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import asdict, dataclass
 from os import PathLike
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
+from uuid import uuid4
+
+try:  # POSIX-only; the managed cache degrades to lock-free on others.
+    import fcntl
+except ImportError:  # pragma: no cover - Windows and friends
+    fcntl = None  # type: ignore[assignment]
 
 import pandas as pd
 
 logger = logging.getLogger(__name__)
 
 # Column order requested from ``mmseqs easy-search`` via --format-output.
+# ``qheader``/``theader`` report the full FASTA headers, so sequence names
+# that happen to look like numbers are never mistaken for internal IDs.
 _FORMAT_COLUMNS = (
-    "query,target,fident,alnlen,mismatch,gapopen,"
+    "qheader,theader,fident,alnlen,mismatch,gapopen,"
     "qstart,qend,tstart,tend,evalue,bits"
 )
 
@@ -163,25 +172,19 @@ def _execute_search(
         ],
         check=True,
     )
-    results = _convert_output_to_df(
-        result_file, query_fasta, target_fasta
-    )
+    results = _convert_output_to_df(result_file)
     if verbose:
         logger.info("MMseqs2 search returned %d hits", len(results))
     return results
 
 
-def _convert_output_to_df(
-    result_file: str | PathLike[str],
-    query_fasta: str | PathLike[str],
-    target_fasta: str | PathLike[str],
-) -> pd.DataFrame:
+def _convert_output_to_df(result_file: str | PathLike[str]) -> pd.DataFrame:
     """Convert MMseqs2 tabular output into a pandas DataFrame.
 
-    Numeric sequence identifiers produced by older MMseqs2 releases are
-    resolved to the FASTA headers at the corresponding input positions.
+    The ``qheader``/``theader`` columns requested in :data:`_FORMAT_COLUMNS`
+    carry the full FASTA headers, so names are passed through unchanged --
+    including names that consist only of digits.
     """
-    header_cache: dict[str, list[str]] = {}
     rows: list[dict[str, str | float]] = []
     expected_fields = len(_FORMAT_COLUMNS.split(","))
 
@@ -211,8 +214,6 @@ def _convert_output_to_df(
                 bitscore,
             ) = fields
 
-            query = _resolve_sequence_name(query, query_fasta, header_cache)
-            target = _resolve_sequence_name(target, target_fasta, header_cache)
             identity = float(fident)
             if identity > 1.0:  # Older releases report percent directly.
                 identity /= 100.0
@@ -235,27 +236,6 @@ def _convert_output_to_df(
     return pd.DataFrame(rows, columns=_RESULT_COLUMNS)
 
 
-def _resolve_sequence_name(
-    value: str,
-    fasta_path: str | PathLike[str],
-    header_cache: dict[str, list[str]],
-) -> str:
-    """Resolve one MMseqs2 sequence identifier to a readable name.
-
-    Current MMseqs2 releases report sequence names directly. Older releases
-    report zero-based positions in the input FASTA; those are resolved to the
-    corresponding FASTA headers.
-    """
-    if not value.isdigit():
-        return value
-
-    key = str(fasta_path)
-    if key not in header_cache:
-        header_cache[key] = _read_fasta_headers(fasta_path)
-    headers = header_cache[key]
-    return _resolve_id(value, headers)
-
-
 def _read_fasta_headers(fasta_path: str | PathLike[str]) -> list[str]:
     """Read the FASTA header lines of ``fasta_path`` in input order."""
     headers: list[str] = []
@@ -265,20 +245,6 @@ def _read_fasta_headers(fasta_path: str | PathLike[str]) -> list[str]:
             if line.startswith(">"):
                 headers.append(line[1:])
     return headers
-
-
-def _resolve_id(value: str, headers: list[str]) -> str:
-    """Resolve a numeric MMseqs2 sequence ID to the FASTA header at its
-    zero-based position, passing non-numeric names through unchanged."""
-    if not value.isdigit():
-        return value
-    index = int(value)
-    if not 0 <= index < len(headers):
-        raise ValueError(
-            f"MMseqs2 sequence index {value} is outside the input "
-            f"database with {len(headers)} sequences."
-        )
-    return headers[index]
 
 
 # ---------------------------------------------------------------------------
@@ -297,7 +263,9 @@ _HIT_FORMAT_COLUMNS = (
 # ``mmseqs search`` defaults to ``--alignment-mode 2``, which does not compute
 # sequence identity, so ``fident``/``mismatch`` come back wrong. Mode 3 (the
 # default of ``mmseqs easy-search``) adds ``seq.id`` and yields correct
-# identity/coverage values.
+# identity/coverage values. Mode 3 alone still discards the alignment
+# backtrace, which ``mismatch``/``gapopen`` need, so :func:`search` also
+# passes ``-a 1`` to keep the backtrace in the result database.
 _SEARCH_ALIGNMENT_MODE = 3
 
 # Field order matching :data:`_HIT_FORMAT_COLUMNS`.
@@ -340,9 +308,19 @@ _HIT_FLOAT_FIELDS = frozenset({"fident", "qcov", "tcov", "evalue", "bits"})
 class Hit:
     """A single MMseqs2 alignment row.
 
-    ``query`` and ``target`` are FASTA headers (never MMseqs2-internal IDs or
-    parsed accessions). ``fident``, ``qcov`` and ``tcov`` are fractions in the
-    range ``0`` to ``1``.
+    ``query`` and ``target`` are FASTA headers (never MMseqs2-internal keys
+    or parsed accessions).
+
+    Coordinate and unit conventions:
+
+    * ``qstart``/``qend`` and ``tstart``/``tend`` are 1-based, inclusive
+      alignment endpoints on the query and target sequences.
+    * ``fident`` is the sequence identity of the aligned region as a
+      fraction in ``0`` to ``1``; ``qcov``/``tcov`` are the covered
+      fractions of query and target, also in ``0`` to ``1``.
+    * ``mismatch`` and ``gapopen`` are exact counters of mismatched aligned
+      positions and opened gaps, derived from the alignment backtrace that
+      :func:`search` stores via ``mmseqs search -a 1``.
     """
 
     query: str
@@ -382,35 +360,65 @@ def _cache_root() -> Path:
 
 
 def _managed_database_path(key: str) -> Path:
-    """Return (and ensure the parent of) a managed database path for ``key``."""
+    """Return the path through the current-generation pointer for ``key``."""
     root = _cache_root()
     root.mkdir(parents=True, exist_ok=True)
-    return root / key
+    return root / f"{key}.cache" / "current" / "db"
 
 
-def _database_files_complete(path: Path) -> bool:
+def _database_files_complete(path: Path, require_headers: bool = False) -> bool:
     """Whether ``path`` looks like a complete MMseqs2 database.
 
-    Handles both single-file databases (``path``) and sharded databases
-    (``path.0``, ``path.1``, ...).
+    Checks the data file(s), the index, and the ``.dbtype`` marker. Handles
+    single-file databases (``path``) and sharded databases (``path.0``,
+    ``path.1``, ...). MMseqs2 writes one index for the whole database
+    (``path.index``), including sharded ones, and one ``.dbtype`` marker.
+    ``require_headers`` additionally demands the header database
+    (``path_h`` with its own index) that sequence databases created from
+    FASTA carry; result databases do not have one.
     """
-    has_data = path.exists() or Path(f"{path}.0").exists()
-    return has_data and Path(f"{path}.index").exists()
+    data_files: list[Path] = []
+    if path.exists():
+        data_files.append(path)
+    else:
+        part = 0
+        while Path(f"{path}.{part}").exists():
+            data_files.append(Path(f"{path}.{part}"))
+            part += 1
+    if not data_files:
+        return False
+    if not Path(f"{path}.index").exists():
+        return False
+    if not Path(f"{path}.dbtype").exists():
+        return False
+    if require_headers:
+        if not Path(f"{path}_h").exists():
+            return False
+        if not Path(f"{path}_h.index").exists():
+            return False
+    return True
 
 
-def _count_sequences(path: Path) -> int:
-    """Return the number of sequences in the database at ``path``."""
-    index_path = Path(f"{path}.index")
-    if not index_path.exists():
-        raise FileNotFoundError(
-            f"MMseqs2 database index not found: {index_path}"
-        )
-    count = 0
-    with open(index_path) as fp:
+def _read_index_keys(path: Path) -> list[int]:
+    """Read the internal database keys of ``path`` in database order.
+
+    MMseqs2 stores the keys in the database index file (``path.index``;
+    one index covers the whole database, also when sharded). Keys are *not*
+    necessarily zero-based or contiguous: subsets and other derived
+    databases keep the keys of their source sequences. The order of the
+    returned keys matches the order in which ``convert2fasta`` emits the
+    sequences.
+    """
+    keys: list[int] = []
+    index_file = Path(f"{path}.index")
+    if not index_file.exists():
+        return keys
+    with open(index_file) as fp:
         for line in fp:
-            if line.strip():
-                count += 1
-    return count
+            fields = line.split()
+            if fields:
+                keys.append(int(fields[0]))
+    return keys
 
 
 def _parse_hit_line(line: str) -> Hit:
@@ -469,23 +477,33 @@ class Database:
 
     Opening a database is lazy: no sequences are loaded until they are
     requested. Sequence names exposed by the public API are FASTA headers;
-    MMseqs2-internal numeric IDs are an implementation detail.
+    MMseqs2-internal database keys are only exposed through :attr:`ids` and
+    integer lookups.
+
+    Internal keys are *not* necessarily zero-based or contiguous: databases
+    created by :meth:`subset` or :func:`cluster` keep the keys of their
+    source sequences. Integer arguments therefore refer to database keys,
+    not to positions in :attr:`headers`.
 
     A database created by :meth:`subset` (or by :func:`cluster` for the
-    representative database) lives in a temporary directory that is kept alive
-    for as long as this handle is referenced and removed afterwards. Use an
-    explicit path with :func:`createdb` when a database should outlive the
-    handle.
+    representative database) lives in a temporary directory that is kept
+    alive for as long as this handle is referenced and removed afterwards.
+    Use an explicit path with :func:`createdb` when a database should
+    outlive the handle.
     """
 
     def __init__(self, path: str | PathLike[str]) -> None:
         self._path = Path(path)
-        if not _database_files_complete(self._path):
+        if not _database_files_complete(self._path, require_headers=True):
             raise FileNotFoundError(
                 f"Not a complete MMseqs2 database: {self._path}"
             )
         self._headers: tuple[str, ...] | None = None
-        self._name_to_id: dict[str, int] | None = None
+        self._keys: tuple[int, ...] | None = None
+        # Full headers and parsed names may each identify several keys.
+        # Inherited lookup files are filtered against this database's keys.
+        self._headers_to_keys: dict[str, list[int]] | None = None
+        self._parsed_to_keys: dict[str, list[int]] | None = None
         # Holds a TemporaryDirectory for temporary-backed databases so the
         # backing files survive as long as this handle is referenced.
         self._keepalive: Any = None
@@ -496,15 +514,22 @@ class Database:
         return self._path
 
     def __len__(self) -> int:
-        return _count_sequences(self._path)
+        return len(self.ids)
 
     def __repr__(self) -> str:
         return f"Database({str(self._path)!r})"
 
     @property
     def ids(self) -> tuple[int, ...]:
-        """Internal MMseqs2 IDs (zero-based sequence positions)."""
-        return tuple(range(len(self)))
+        """Internal MMseqs2 database keys, in database order.
+
+        These are the keys MMseqs2 stores in the database index; they are
+        not necessarily zero-based or contiguous (subsets keep the keys of
+        their source sequences). Integer lookups accept these keys.
+        """
+        if self._keys is None:
+            self._keys = tuple(_read_index_keys(self._path))
+        return self._keys
 
     @property
     def headers(self) -> tuple[str, ...]:
@@ -519,45 +544,131 @@ class Database:
             _run_mmseqs(["convert2fasta", str(self._path), str(fasta)])
             return tuple(_read_fasta_headers(fasta))
 
+    def _keyed_headers(self) -> tuple[tuple[int, str], ...]:
+        """Pair each internal key with its FASTA header, in database order."""
+        keys = self.ids
+        headers = self.headers
+        if len(keys) != len(headers):
+            raise RuntimeError(
+                f"Database {self._path} reports {len(keys)} keys but "
+                f"{len(headers)} headers; the database may be corrupted."
+            )
+        return tuple(zip(keys, headers))
+
+    def _name_lookups(
+        self,
+    ) -> tuple[dict[str, list[int]], dict[str, list[int]]]:
+        """Return ``(full header -> keys, parsed name -> keys)`` mappings.
+
+        Values are lists because the same name can belong to several
+        sequences; callers decide how to treat ambiguity.
+        """
+        if self._headers_to_keys is None:
+            headers_to_keys: dict[str, list[int]] = {}
+            parsed_to_keys: dict[str, list[int]] = {}
+            for key, header in self._keyed_headers():
+                headers_to_keys.setdefault(header, []).append(key)
+                tokens = header.split()
+                if tokens:
+                    parsed_to_keys.setdefault(tokens[0], []).append(key)
+            lookup_path = Path(f"{self._path}.lookup")
+            if lookup_path.exists():
+                present_keys = set(self.ids)
+                with open(lookup_path) as fp:
+                    for line in fp:
+                        fields = line.rstrip("\n").split("\t")
+                        if len(fields) < 2:
+                            continue
+                        key = int(fields[0])
+                        if key in present_keys:
+                            matches = parsed_to_keys.setdefault(fields[1], [])
+                            if key not in matches:
+                                matches.append(key)
+            self._headers_to_keys = headers_to_keys
+            self._parsed_to_keys = parsed_to_keys
+        return self._headers_to_keys, self._parsed_to_keys  # type: ignore[return-value]
+
     @property
     def lookup(self) -> MappingProxyType:
-        """Read-only mapping from sequence name to internal ID.
+        """Read-only mapping from sequence name to internal database key.
 
-        The mapping prefers full FASTA headers and falls back to the parsed
-        names MMseqs2 stores in its ``.lookup`` file. Intended for debugging
-        and interoperability; prefer :meth:`sequence`, :meth:`contains`, and
-        :meth:`subset`, which accept either form.
+        The mapping contains full FASTA headers and, where unambiguous, the
+        parsed names MMseqs2 derives from them. Names shared by several
+        sequences are omitted because a mapping cannot represent them
+        uniquely. Intended for debugging and interoperability; prefer
+        :meth:`sequence`, :meth:`contains`, and :meth:`subset`, which
+        accept either form and reject ambiguous names explicitly.
         """
-        return MappingProxyType(dict(self._name_to_id_map()))
+        headers_to_keys, parsed_to_keys = self._name_lookups()
+        mapping: dict[str, int] = {}
+        for name, keys in headers_to_keys.items():
+            if len(keys) == 1:
+                mapping[name] = keys[0]
+            else:
+                logger.debug(
+                    "Omitting ambiguous name %r (%d sequences) from lookup",
+                    name,
+                    len(keys),
+                )
+        for name, keys in parsed_to_keys.items():
+            if name in mapping:
+                continue
+            if len(keys) == 1:
+                mapping[name] = keys[0]
+        return MappingProxyType(mapping)
 
-    def header(self, sequence_id: int) -> str:
-        """FASTA header at internal ID ``sequence_id``."""
-        headers = self.headers
-        if not 0 <= sequence_id < len(headers):
-            raise IndexError(
-                f"Sequence ID {sequence_id} is outside the database with "
-                f"{len(headers)} sequences."
+    def header(self, sequence_key: int) -> str:
+        """FASTA header stored under internal database key ``sequence_key``.
+
+        Raises:
+            KeyError: If no sequence carries the key.
+        """
+        if isinstance(sequence_key, bool) or not isinstance(sequence_key, int):
+            raise TypeError(
+                "Sequence key must be an int, got "
+                f"{type(sequence_key).__name__}"
             )
-        return headers[sequence_id]
+        position = self._key_position(sequence_key)
+        return self.headers[position]
+
+    def _key_position(self, sequence_key: int) -> int:
+        """Index of ``sequence_key`` within :attr:`ids`, or raise KeyError."""
+        keys = self.ids
+        for position, key in enumerate(keys):
+            if key == sequence_key:
+                return position
+        raise KeyError(
+            f"Database key {sequence_key} is not in database {self._path}"
+        )
 
     def contains(self, name_or_id: str | int) -> bool:
-        """Whether a FASTA header, parsed name, or internal ID is present."""
+        """Whether exactly one sequence is identified by the argument.
+
+        Accepts internal keys, full FASTA headers, and parsed names. Names
+        shared by several sequences are reported as not contained, because
+        they cannot select a single record unambiguously.
+        """
         try:
             self._resolve(name_or_id)
-        except (KeyError, IndexError, ValueError):
+        except (KeyError, ValueError):
             return False
         return True
 
     def sequence(self, name_or_id: str | int) -> str:
-        """Sequence string for a FASTA header, parsed name, or internal ID."""
-        position = self._resolve(name_or_id)
-        return self._fetch_sequence(position)
+        """Sequence string for an internal key, FASTA header, or parsed name.
 
-    def _fetch_sequence(self, position: int) -> str:
+        Raises:
+            KeyError: If no sequence matches.
+            ValueError: If the identifier matches several sequences.
+        """
+        key = self._resolve(name_or_id)
+        return self._fetch_sequence(key)
+
+    def _fetch_sequence(self, key: int) -> str:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             keys = tmp_path / "keys.txt"
-            keys.write_text(f"{position}\n")
+            keys.write_text(f"{key}\n")
             subset = tmp_path / "single"
             _run_mmseqs(
                 [
@@ -576,32 +687,34 @@ class Database:
     def subset(self, names_or_ids: Iterable[str | int]) -> Database:
         """Create a database holding exactly the given sequences.
 
-        Selection may mix FASTA headers, parsed names, and internal IDs;
-        duplicates are collapsed. The new database preserves the sequence
-        order of this database. The result lives in a temporary directory
-        that is kept alive while the returned handle is referenced.
+        Selection may mix internal keys, full FASTA headers, and parsed
+        names; duplicates are collapsed and ambiguous names are rejected.
+        The new database preserves the sequence order of this database and
+        keeps the internal keys of the selected sequences. The result lives
+        in a temporary directory that is kept alive while the returned
+        handle is referenced.
         """
-        positions: list[int] = []
+        keys: list[int] = []
         seen: set[int] = set()
         for item in names_or_ids:
-            position = self._resolve(item)
-            if position not in seen:
-                seen.add(position)
-                positions.append(position)
-        if not positions:
+            key = self._resolve(item)
+            if key not in seen:
+                seen.add(key)
+                keys.append(key)
+        if not keys:
             raise ValueError(
                 "subset() requires at least one sequence name or ID"
             )
-        positions.sort()
+        keys.sort()
 
         keepalive = tempfile.TemporaryDirectory()
         db_path = Path(keepalive.name) / "subset"
-        keys = Path(keepalive.name) / "keys.txt"
-        keys.write_text("".join(f"{position}\n" for position in positions))
+        keys_file = Path(keepalive.name) / "keys.txt"
+        keys_file.write_text("".join(f"{key}\n" for key in keys))
         _run_mmseqs(
             [
                 "createsubdb",
-                str(keys),
+                str(keys_file),
                 str(self._path),
                 str(db_path),
                 "--id-mode",
@@ -612,61 +725,43 @@ class Database:
         database._keepalive = keepalive
         return database
 
-    def _resolve(self, name_or_id: str | int) -> int:
-        """Resolve a name or internal ID to a zero-based position."""
+    def _find_keys(self, name_or_id: str | int) -> list[int]:
+        """All database keys matching a key, full header, or parsed name."""
         if isinstance(name_or_id, bool):
-            raise TypeError("Sequence ID must be an int, not a bool")
+            raise TypeError("Sequence key must be an int, not a bool")
         if isinstance(name_or_id, int):
-            if not 0 <= name_or_id < len(self):
-                raise IndexError(
-                    f"Sequence ID {name_or_id} is outside the database with "
-                    f"{len(self)} sequences."
-                )
-            return name_or_id
+            return [name_or_id] if name_or_id in self.ids else []
         if not isinstance(name_or_id, str):
             raise TypeError(
                 "Sequence identifier must be a str or int, got "
                 f"{type(name_or_id).__name__}"
             )
-        mapping = self._name_to_id_map()
-        try:
-            return mapping[name_or_id]
-        except KeyError:
+        headers_to_keys, parsed_to_keys = self._name_lookups()
+        matches = headers_to_keys.get(name_or_id)
+        if matches:
+            return list(matches)
+        return list(parsed_to_keys.get(name_or_id, ()))
+
+    def _resolve(self, name_or_id: str | int) -> int:
+        """Resolve a key, header, or parsed name to one database key.
+
+        Raises:
+            KeyError: If nothing matches.
+            ValueError: If the identifier matches several sequences.
+        """
+        matches = self._find_keys(name_or_id)
+        if not matches:
             raise KeyError(
                 f"Sequence {name_or_id!r} is not in database {self._path}"
-            ) from None
-
-    def _name_to_id_map(self) -> dict[str, int]:
-        if self._name_to_id is None:
-            mapping: dict[str, int] = {}
-            for position, header in enumerate(self.headers):
-                mapping[header] = position
-            for name, position in (self._read_lookup() or {}).items():
-                mapping.setdefault(name, position)
-            self._name_to_id = mapping
-        return self._name_to_id
-
-    def _read_lookup(self) -> dict[str, int] | None:
-        lookup_path = Path(f"{self._path}.lookup")
-        if not lookup_path.exists():
-            return None
-        result: dict[str, int] = {}
-        try:
-            with open(lookup_path) as fp:
-                for line in fp:
-                    line = line.rstrip("\n")
-                    if not line.strip():
-                        continue
-                    parts = line.split("\t")
-                    if len(parts) < 2:
-                        continue
-                    result[parts[1]] = int(parts[0])
-        except (OSError, ValueError):
-            return None
-        # Reject stale lookups (e.g. a subset DB inherits its parent's).
-        if result and max(result.values()) >= len(self):
-            return None
-        return result
+            )
+        if len(matches) > 1:
+            raise ValueError(
+                f"Sequence identifier {name_or_id!r} matches "
+                f"{len(matches)} sequences in database {self._path}; use a "
+                "full FASTA header or an internal key to select one "
+                "unambiguously."
+            )
+        return matches[0]
 
 
 class SearchResults:
@@ -674,8 +769,10 @@ class SearchResults:
 
     Iteration streams hits from the MMseqs2 result database; the full hit set
     is never materialized in memory unless :meth:`to_dataframe` is called.
-    The object keeps its query/target databases and temporary working files
-    alive for as long as it is referenced.
+    The object keeps its query/target databases, the result database, and the
+    temporary working files alive for as long as it is referenced. Each
+    instance converts its result database into its own TSV file, so several
+    result objects may share one working directory without collisions.
     """
 
     def __init__(
@@ -683,14 +780,14 @@ class SearchResults:
         query_db: Database,
         target_db: Database,
         result_db: str | PathLike[str],
-        tmp_owner: Any = None,
+        owners: Sequence[Any] = (),
     ) -> None:
         self._query_db = query_db
         self._target_db = target_db
         self._result_db = Path(result_db)
-        # Holds a TemporaryDirectory so working files survive while results
-        # are still being consumed.
-        self._tmp_owner = tmp_owner
+        # Holds TemporaryDirectory objects so working files survive while
+        # results are still being consumed.
+        self._owners = list(owners)
         self._tsv_path: Path | None = None
 
     def __iter__(self) -> Iterator[Hit]:
@@ -703,18 +800,27 @@ class SearchResults:
 
     def _ensure_tsv(self) -> Path:
         if self._tsv_path is None:
-            self._tsv_path = self._result_db.parent / "mmseqs_hits.tsv"
-            _run_mmseqs(
-                [
-                    "convertalis",
-                    str(self._query_db.path),
-                    str(self._target_db.path),
-                    str(self._result_db),
-                    str(self._tsv_path),
-                    "--format-output",
-                    _HIT_FORMAT_COLUMNS,
-                ]
-            )
+            # A private directory also isolates directly constructed result
+            # handles whose databases have the same parent directory.
+            with tempfile.TemporaryDirectory(
+                prefix="mmseqs-hits-", dir=self._result_db.parent
+            ) as tmp:
+                partial_path = Path(tmp) / "hits.tsv"
+                _run_mmseqs(
+                    [
+                        "convertalis",
+                        str(self._query_db.path),
+                        str(self._target_db.path),
+                        str(self._result_db),
+                        str(partial_path),
+                        "--format-output",
+                        _HIT_FORMAT_COLUMNS,
+                    ]
+                )
+                # Give each instance its own cache and publish only success.
+                tsv_path = self._result_db.parent / f"hits-{uuid4().hex}.tsv"
+                os.replace(partial_path, tsv_path)
+                self._tsv_path = tsv_path
         return self._tsv_path
 
     def to_dataframe(self) -> pd.DataFrame:
@@ -798,21 +904,109 @@ class ClusterResult:
                     fp.write(f"{representative}\t{member}\n")
 
 
+@contextlib.contextmanager
+def _cache_lock(key: str) -> Iterator[None]:
+    """Serialize database creation for one managed cache key.
+
+    Uses an advisory ``flock`` where available. On platforms without
+    ``fcntl`` creation proceeds without the lock; single-process use is
+    unaffected either way.
+    """
+    lock_path = _cache_root() / f"{key}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+") as lock_file:
+        if fcntl is not None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        yield
+
+
+def _publish_staged_database(staging_root: Path, db_path: Path) -> None:
+    """Publish a complete generation by atomically replacing its pointer.
+
+    Generation files are never replaced individually. Readers pin the resolved
+    path under the cache lock, so old handles keep using their old generation
+    even when another caller rebuilds the same cache entry. Retained
+    generations must not be deleted while handles may still use them.
+    """
+    entry = db_path.parent.parent
+    entry.mkdir(parents=True, exist_ok=True)
+    generation = entry / f"generation-{uuid4().hex}"
+    os.replace(staging_root, generation)
+    pointer = entry / f".current-{uuid4().hex}"
+    try:
+        pointer.symlink_to(generation.name, target_is_directory=True)
+        os.replace(pointer, entry / "current")
+    finally:
+        pointer.unlink(missing_ok=True)
+
+
+def _createdb_managed(
+    source: Path,
+    db_path: Path,
+    threads: int | None,
+) -> None:
+    """Build a private generation and publish it only once complete.
+
+    A failed publication leaves either the previous generation or the new
+    complete one selected. An unreferenced generation may remain after an
+    interruption, but no reader can observe a mixture of generations.
+    """
+    staging_root = Path(
+        tempfile.mkdtemp(prefix=".staging-", dir=str(_cache_root()))
+    )
+    try:
+        staged_db = staging_root / "db"
+        _run_createdb(source, staged_db, threads)
+        if not _database_files_complete(staged_db, require_headers=True):
+            raise RuntimeError(
+                "MMseqs2 did not produce a complete database for "
+                f"{db_path}"
+            )
+        _publish_staged_database(staging_root, db_path)
+    finally:
+        shutil.rmtree(staging_root, ignore_errors=True)
+
+
+def _explicit_database_exists(path: Path) -> bool:
+    """Whether the destination prefix already has database artifacts."""
+    for child in path.parent.iterdir():
+        if not child.name.startswith(path.name):
+            continue
+        suffix = child.name[len(path.name):]
+        if (
+            suffix in ("", ".index", ".dbtype", ".lookup", ".source")
+            or suffix.startswith("_h")
+            or (suffix.startswith(".") and suffix[1:].isdigit())
+        ):
+            return True
+    return False
+
+
 def createdb(
     seqs: str | PathLike[str] | Iterable[tuple[str, str]],
     path: str | PathLike[str] | None = None,
     *,
     threads: int | None = None,
+    rebuild: bool = False,
 ) -> Database:
     """Create an MMseqs2 sequence database.
 
     Args:
         seqs: FASTA file path, or an iterable of ``(header, sequence)`` pairs.
         path: Destination database path. When omitted, a managed location is
-            used: file inputs are cached by path/size/mtime and iterable
-            inputs by content, so repeated calls reuse the same database. Any
-            missing parent directories are created for an explicit ``path``.
+            used: file inputs are cached by resolved path, size, and mtime,
+            and iterable inputs by content, so repeated calls reuse the same
+            database. Managed cache entries are created under a lock and
+            published as complete generations via an atomic pointer switch.
+            Existing handles keep their generation across rebuilds. Any missing
+            parent directories are created for an explicit ``path``; existing
+            destination database artifacts raise ``FileExistsError``.
         threads: Number of CPU threads; MMseqs2 uses all cores when omitted.
+        rebuild: Ignore an existing managed cache entry and rebuild it from
+            the current input. Use this after the input file changed without
+            its path, size, or mtime changing. Only applies to managed
+            cache locations. Existing explicit destinations are rejected
+            regardless of this flag.
 
     Returns:
         A :class:`Database` handle for the created database.
@@ -834,6 +1028,10 @@ def createdb(
         if path is not None:
             db_path = Path(path)
             db_path.parent.mkdir(parents=True, exist_ok=True)
+            if _explicit_database_exists(db_path):
+                raise FileExistsError(
+                    f"Database destination already exists: {db_path}"
+                )
             _run_createdb(source, db_path, threads)
             return Database(db_path)
 
@@ -843,9 +1041,14 @@ def createdb(
             else _content_cache_key(source)
         )
         db_path = _managed_database_path(key)
-        if not _database_files_complete(db_path):
-            _run_createdb(source, db_path, threads)
-        return Database(db_path)
+        with _cache_lock(key):
+            # Re-check inside the lock: another process may have created the
+            # database while this one waited.
+            complete = _database_files_complete(db_path, require_headers=True)
+            if rebuild or not complete:
+                _createdb_managed(source, db_path, threads)
+            # Resolve under the lock: this handle must stay on this generation.
+            return Database(db_path.resolve(strict=True))
     finally:
         if staged is not None:
             shutil.rmtree(staged[0].name, ignore_errors=True)
@@ -874,12 +1077,16 @@ def search(
         target_db: Target database, path, or sequence iterable.
         min_seq_id: Minimum sequence identity (fraction 0-1).
         cov: Minimum coverage fraction (see ``cov_mode``).
-        cov_mode: MMseqs2 ``--cov-mode`` (0-4).
+        cov_mode: MMseqs2 ``--cov-mode`` (0-5); mode 0 requires the
+            coverage fraction to hold for both query and target.
         max_seqs: Maximum results per query passing the prefilter.
         evalue: Maximum E-value to report.
         threads: Number of CPU threads.
         tmp: Working directory; a temporary directory removed afterwards is
-            used when omitted.
+            used when omitted. Each search creates its own subdirectory
+            inside it, so repeated searches may share one directory. Files
+            inside an explicit ``tmp`` persist while the returned results are
+            referenced; materialized Hit objects do not retain these files.
         unique_targets: Reduce to one hit per target via :func:`best_per_group`
             instead of returning the full hit list.
         best_by: Field maximized when ``unique_targets`` is set.
@@ -888,6 +1095,11 @@ def search(
     Returns:
         Lazy :class:`SearchResults`, or a ``list[Hit]`` of best-per-target
         hits when ``unique_targets`` is true.
+
+    Notes:
+        The search stores the alignment backtrace (``mmseqs search -a 1``)
+        so that :attr:`Hit.mismatch` and :attr:`Hit.gapopen` are exact
+        counters; this increases the size of the result database on disk.
     """
     _require_mmseqs()
     query = _as_database(query_db)
@@ -895,22 +1107,35 @@ def search(
     _validate_hit_field(best_by)
     _validate_hit_field(tie_break)
 
+    # Every search gets its own working subdirectory, so repeated searches
+    # may share the same ``tmp`` directory without name collisions. The
+    # subdirectory is removed with the results once nothing references them
+    # any more.
     tmp_owner: Any = None
     if tmp is None:
         tmp_owner = tempfile.TemporaryDirectory()
-        tmp_path = Path(tmp_owner.name)
+        base_dir = tmp_owner.name
     else:
-        tmp_path = Path(tmp)
+        Path(tmp).mkdir(parents=True, exist_ok=True)
+        base_dir = str(tmp)
+    work_owner = tempfile.TemporaryDirectory(
+        prefix="mmseqs-search-", dir=base_dir
+    )
+    work_dir = Path(work_owner.name)
 
-    result_db = tmp_path / "search_result"
+    result_db = work_dir / "search_result"
     args = [
         "search",
         str(query.path),
         str(target.path),
         str(result_db),
-        str(tmp_path),
+        str(work_dir),
         "--alignment-mode",
         str(_SEARCH_ALIGNMENT_MODE),
+        # Keep the alignment backtrace so convertalis can compute exact
+        # mismatch/gapopen counters; mode 3 alone discards it.
+        "-a",
+        "1",
     ]
     if evalue is not None:
         args += ["-e", str(evalue)]
@@ -927,7 +1152,8 @@ def search(
     _run_mmseqs(args)
     logger.info("MMseqs2 search of %s against %s finished", query.path, target.path)
 
-    results = SearchResults(query, target, result_db, tmp_owner=tmp_owner)
+    owners = [owner for owner in (tmp_owner, work_owner) if owner is not None]
+    results = SearchResults(query, target, result_db, owners=owners)
     if unique_targets:
         return best_per_group(
             results, key="target", by=best_by, tie_break=tie_break
@@ -945,16 +1171,26 @@ def cluster(
 ) -> ClusterResult:
     """Cluster a database and resolve representative memberships.
 
-    Wraps ``mmseqs cluster``, ``createtsv``, and ``result2repseq``. Members
-    and representatives are keyed by FASTA header.
+    Wraps ``mmseqs cluster``, ``createtsv --full-header``, and
+    ``result2repseq``. Members and representatives are keyed by full FASTA
+    header; the membership mapping is resolved from the full headers, so
+    sequences whose parsed names collide stay distinct. Sequences sharing
+    an identical full header cannot be told apart in the mapping.
+
+    ``cov`` is passed to ``mmseqs cluster`` without ``--cov-mode``, i.e.
+    with MMseqs2's default mode 0: the fraction must hold for the coverage
+    of both the representative and the member.
 
     Args:
         query_db: Database (or path/sequence iterable) to cluster.
         min_seq_id: Minimum sequence identity between cluster members.
-        cov: Minimum coverage of the representative by each member.
+        cov: Minimum coverage fraction required for both cluster
+            representatives and members (MMseqs2 ``--cov-mode`` 0).
         threads: Number of CPU threads.
         tmp: Working directory; a temporary directory removed afterwards is
-            used when omitted.
+            used when omitted. The clustering itself runs in a private
+            subdirectory that is removed before this function returns, even
+            when ``tmp`` is given explicitly.
 
     Returns:
         A :class:`ClusterResult` with `.representatives` and `.members`.
@@ -965,64 +1201,117 @@ def cluster(
     tmp_owner: Any = None
     if tmp is None:
         tmp_owner = tempfile.TemporaryDirectory()
-        tmp_path = Path(tmp_owner.name)
+        base_dir = tmp_owner.name
     else:
-        tmp_path = Path(tmp)
+        Path(tmp).mkdir(parents=True, exist_ok=True)
+        base_dir = str(tmp)
+    # Private subdirectory per call: repeated cluster() calls may share the
+    # same tmp directory without name collisions.
+    work_owner = tempfile.TemporaryDirectory(
+        prefix="mmseqs-cluster-", dir=base_dir
+    )
+    work_dir = Path(work_owner.name)
 
-    cluster_db = tmp_path / "cluster_result"
-    args = [
-        "cluster",
-        str(source.path),
-        str(cluster_db),
-        str(tmp_path),
-        "--min-seq-id",
-        str(min_seq_id),
-        "-c",
-        str(cov),
-    ]
-    if threads is not None:
-        args += ["--threads", str(threads)]
-    _run_mmseqs(args)
-
-    tsv_path = tmp_path / "clusters.tsv"
-    _run_mmseqs(
-        [
-            "createtsv",
-            str(source.path),
+    try:
+        cluster_db = work_dir / "cluster_result"
+        args = [
+            "cluster",
             str(source.path),
             str(cluster_db),
-            str(tsv_path),
+            str(work_dir),
+            "--min-seq-id",
+            str(min_seq_id),
+            "-c",
+            str(cov),
         ]
-    )
+        if threads is not None:
+            args += ["--threads", str(threads)]
+        _run_mmseqs(args)
 
+        tsv_path = work_dir / "clusters.tsv"
+        # --full-header makes createtsv report the full FASTA headers
+        # instead of the parsed names, which can collide between distinct
+        # sequences.
+        _run_mmseqs(
+            [
+                "createtsv",
+                str(source.path),
+                str(source.path),
+                str(cluster_db),
+                str(tsv_path),
+                "--full-header",
+                "1",
+            ]
+        )
+
+        members = _read_cluster_members(tsv_path, source)
+
+        rep_keepalive = tempfile.TemporaryDirectory()
+        representatives_path = Path(rep_keepalive.name) / "representatives"
+        _run_mmseqs(
+            [
+                "result2repseq",
+                str(source.path),
+                str(cluster_db),
+                str(representatives_path),
+            ]
+        )
+        representatives = Database(representatives_path)
+        representatives._keepalive = rep_keepalive
+    finally:
+        # The cluster database and TSV are not needed after parsing; remove
+        # them from both managed and user-provided working directories.
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+    logger.info(
+        "Clustered %s into %d clusters", source.path, len(members)
+    )
+    return ClusterResult(source, members, representatives)
+
+
+def _read_cluster_members(tsv_path: Path, source: Database) -> dict[str, list[str]]:
+    """Parse a ``createtsv --full-header`` membership TSV.
+
+    Full headers are quoted by MMseqs2 when they contain whitespace; the
+    quotes are stripped here. Every reported header must exist in the
+    clustered database, otherwise the output is rejected instead of being
+    silently passed through.
+    """
+    known_headers = set(source.headers)
     members: dict[str, list[str]] = {}
     with open(tsv_path) as fp:
         for line in fp:
             line = line.rstrip("\n")
             if not line:
                 continue
-            representative, member = line.split("\t")
-            rep_header = _resolve_name_to_header(representative, source)
-            member_header = _resolve_name_to_header(member, source)
-            members.setdefault(rep_header, []).append(member_header)
+            fields = line.split("\t")
+            if len(fields) != 2:
+                raise ValueError(
+                    f"Unexpected createtsv line: {line!r}"
+                )
+            representative = _unquote_createtsv_field(fields[0])
+            member = _unquote_createtsv_field(fields[1])
+            for header in (representative, member):
+                if header not in known_headers:
+                    raise RuntimeError(
+                        "createtsv reported header "
+                        f"{header!r} which is not in database {source.path}; "
+                        "the clustering output cannot be trusted."
+                    )
+            members.setdefault(representative, []).append(member)
+    return members
 
-    rep_keepalive = tempfile.TemporaryDirectory()
-    representatives_path = Path(rep_keepalive.name) / "representatives"
-    _run_mmseqs(
-        [
-            "result2repseq",
-            str(source.path),
-            str(cluster_db),
-            str(representatives_path),
-        ]
-    )
-    representatives = Database(representatives_path)
-    representatives._keepalive = rep_keepalive
 
-    logger.info(
-        "Clustered %s into %d clusters", source.path, len(members)
-    )
-    return ClusterResult(source, members, representatives)
+def _unquote_createtsv_field(field: str) -> str:
+    """Strip the quoting ``createtsv --full-header`` adds around headers.
+
+    MMseqs2 wraps a full header in double quotes when it contains
+    whitespace. FASTA headers containing double quotes are rejected by
+    ``mmseqs createdb``, so a leading quote always marks quoting.
+    """
+    if len(field) >= 2 and field.startswith('"') and field.endswith('"'):
+        return field[1:-1]
+    return field
 
 
 def best_per_group(
@@ -1037,7 +1326,10 @@ def best_per_group(
     Args:
         hits: Iterable of :class:`Hit` objects (streamed, not materialized).
         key: Hit field defining the group (e.g. ``"target"``).
-        by: Hit field maximized within each group.
+        by: Hit field maximized within each group. Note that the field is
+            always *maximized*: ``by="evalue"`` selects the worst E-value
+            per group, so use ``"bits"`` or ``"fident"`` for meaningful
+            results.
         tie_break: Hit field used to break ties; the first hit wins when both
             values are equal.
 
@@ -1165,12 +1457,3 @@ def _content_cache_key(path: Path) -> str:
         for chunk in iter(lambda: fp.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
-
-
-def _resolve_name_to_header(name: str, db: Database) -> str:
-    """Resolve an MMseqs2-reported name to the database's FASTA header."""
-    try:
-        position = db._resolve(name)
-    except (KeyError, IndexError, ValueError):
-        return name
-    return db.headers[position]

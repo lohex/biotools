@@ -98,7 +98,10 @@ class MmseqsSearchParsingTests(unittest.TestCase):
 
         self.assertAlmostEqual(results.iloc[0]["identity"], 95.4)
 
-    def test_legacy_numeric_ids_resolve_to_fasta_headers(self) -> None:
+    def test_numeric_names_pass_through_unchanged(self) -> None:
+        # Names reported by MMseqs2 are passed through unchanged; they are
+        # not resolved against the FASTA headers. (qheader/theader output
+        # can contain parsed names that differ from full headers.)
         fake_output = [
             "0\t0\t1.0\t10\t0\t0\t1\t10\t1\t10\t1e-10\t40",
         ]
@@ -116,8 +119,8 @@ class MmseqsSearchParsingTests(unittest.TestCase):
                     query, target, tmp_dir=tmp_dir, verbose=False
                 )
 
-        self.assertEqual(results.iloc[0]["query"], "first header")
-        self.assertEqual(results.iloc[0]["target"], "only target")
+        self.assertEqual(results.iloc[0]["query"], "0")
+        self.assertEqual(results.iloc[0]["target"], "0")
 
     def test_malformed_output_line_raises(self) -> None:
         fake_output = ["only\tthree\tcolumns"]
@@ -193,6 +196,21 @@ class MmseqsSearchIntegrationTests(unittest.TestCase):
             verbose=False,
         )
         self.assertEqual(len(results), 2)
+
+    def test_full_headers_pass_through(self) -> None:
+        # R4: qheader/theader report the full FASTA header verbatim; the
+        # wrapper must not resolve or rewrite reported names.
+        query = Path(self._tmp.name) / "pdb_query.fasta"
+        target = Path(self._tmp.name) / "pdb_target.fasta"
+        header = "sp|P12345|PROT_ECOLI Some description here"
+        query.write_text(f">{header}\nMKVLAALLILGPLLFVTLVA\n")
+        target.write_text(f">{header}\nMKVLAALLILGPLLFVTLVA\n")
+
+        results = mmseqs_search(query, target, verbose=False)
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results.iloc[0]["query"], header)
+        self.assertEqual(results.iloc[0]["target"], header)
 
 
 if __name__ == "__main__":
