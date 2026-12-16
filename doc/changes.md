@@ -10,17 +10,10 @@ dated version section and leave `Unreleased` ready for new work.
 
 ### Added
 
-- Added `TODOS/mmseqs_python_api_review_consolidated.md`, consolidating
-  MMseqs2 API review findings, reproduced correctness failures, remaining
-  risks, and regression-test acceptance criteria.
 - Added `mmseqs_search()` to `biotools.sequence` for FASTA-versus-FASTA
   similarity searches with MMseqs2, returning alignments as a pandas
   DataFrame with identity, E-value, bitscore, alignment length, and start/end
   positions.
-- Added the planning document `TODOS/mmseqs_python_api.md`, defining the
-  target MMseqs2 Python API (`Database`, `Hit`, `SearchResults`,
-  `ClusterResult`, `createdb`, `cluster`, `search`, `subset`,
-  `best_per_group`) as an evolution of `mmseqs_search()`.
 - Added the typed MMseqs2 API to `biotools.sequence`: `createdb()`,
   `search()`, `cluster()`, `best_per_group()`, and a `convertalis()` escape
   hatch, plus the `Database`, `Hit`, `SearchResults`, and `ClusterResult`
@@ -165,8 +158,6 @@ dated version section and leave `Unreleased` ready for new work.
 - Replaced the planned ProLIF integration in the peptide–MHC workflow with
   biotools contact detectors and the planned native trajectory/occupancy API;
   limited ProLIF references to optional external benchmarking and literature.
-- Translated the trajectory-analysis and peptide–MHC planning documents in
-  `TODOS/` into English, preserving their examples, equations, and requirements.
 - Updated the contact/water implementation plan status to distinguish existing
   functionality from outstanding acceptance criteria and scientific validation.
 - Added a package-versioning rule in `AGENTS.md`: increment the subversion for

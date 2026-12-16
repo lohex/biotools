@@ -11,3 +11,6 @@ wheels/
 
 # Temporary browser-inspection artifacts
 .playwright-cli/
+
+# Internal planning notes (not part of the repository)
+TODOS/
